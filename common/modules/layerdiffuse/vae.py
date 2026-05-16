@@ -228,8 +228,14 @@ class TransparentVAEDecoder(torch.nn.Module):
             result += [eps]
             break
 
+        if len(result) == 1:
+            return result[0]
+
         result = torch.stack(result, dim=0)
-        median = torch.median(result, dim=0).values
+        if result.device.type == "mps":
+            median = torch.median(result.to("cpu"), dim=0).values.to(result.device)
+        else:
+            median = torch.median(result, dim=0).values
         return median
 
     @torch.no_grad()

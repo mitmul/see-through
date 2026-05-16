@@ -2,6 +2,8 @@ import os
 import os.path as osp
 import gc
 
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
 from modules.layerdiffuse.diffusers_kdiffusion_sdxl import KDiffusionStableDiffusionXLPipeline, UNetFrameConditionModel
 from modules.layerdiffuse.vae import TransparentVAE
 from modules.layerdiffuse.layerdiff3d import UNetFrameConditionModel
@@ -24,13 +26,61 @@ VALID_BODY_PARTS_V2 = [
     'tail', 'wings', 'objects'
 ]
 
+def _resolve_device(device: str | torch.device | None = None) -> torch.device:
+    if device is None or str(device) == 'auto':
+        if torch.cuda.is_available():
+            return torch.device('cuda')
+        if torch.backends.mps.is_available():
+            return torch.device('mps')
+        return torch.device('cpu')
+
+    resolved = torch.device(device)
+    if resolved.type == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA was requested, but torch.cuda.is_available() is false')
+    if resolved.type == 'mps' and not torch.backends.mps.is_available():
+        raise RuntimeError('MPS was requested, but torch.backends.mps.is_available() is false')
+    return resolved
+
+
+def _resolve_dtype(device: torch.device, dtype: str | torch.dtype | None = None) -> torch.dtype:
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    if dtype is not None and dtype != 'auto':
+        dtype_map = {
+            'float32': torch.float32,
+            'fp32': torch.float32,
+            'float16': torch.float16,
+            'fp16': torch.float16,
+            'bfloat16': torch.bfloat16,
+            'bf16': torch.bfloat16,
+        }
+        if dtype not in dtype_map:
+            raise ValueError(f'Unsupported dtype: {dtype}')
+        return dtype_map[dtype]
+
+    if device.type == 'cuda':
+        return torch.bfloat16
+    if device.type == 'mps':
+        return torch.float16
+    return torch.float32
+
+
+def _make_generator(device: torch.device, seed: int) -> torch.Generator:
+    # MPS random generation is still less broadly supported than CPU/CUDA in
+    # PyTorch and diffusers utilities accept a CPU generator for MPS tensors.
+    generator_device = 'cpu' if device.type == 'mps' else device
+    return torch.Generator(device=generator_device).manual_seed(seed)
+
 
 layerdiff_pipeline: KDiffusionStableDiffusionXLPipeline = None
 def apply_layerdiff(
     imgp: str, pretrained: str, num_inference_steps=30, seed=0, save_dir='workspace/layerdiff_output', target_tag_list=VALID_BODY_PARTS_V2, 
-    resolution=1280, vae_ckpt=None, unet_ckpt=None, disable_progressbar=False, cache_tag_embeds=True, group_offload=False):
+    resolution=1280, vae_ckpt=None, unet_ckpt=None, disable_progressbar=False, cache_tag_embeds=True, group_offload=False,
+    device='auto', dtype='auto'):
     
     global layerdiff_pipeline
+    torch_device = _resolve_device(device)
+    torch_dtype = _resolve_dtype(torch_device, dtype)
     if layerdiff_pipeline is None:
         trans_vae = TransparentVAE.from_pretrained(pretrained, subfolder='trans_vae')
         if unet_ckpt is None:
@@ -62,13 +112,16 @@ def apply_layerdiff(
                 layerdiff_pipeline.trans_vae.decoder.load_state_dict(td_sd)
                 print(f'load vae from {vae_ckpt}')
 
-        layerdiff_pipeline.vae.to(dtype=torch.bfloat16, device='cuda')
-        layerdiff_pipeline.trans_vae.to(dtype=torch.bfloat16, device='cuda')
-        layerdiff_pipeline.unet.to(dtype=torch.bfloat16, device='cuda')
-        layerdiff_pipeline.text_encoder.to(dtype=torch.bfloat16, device='cuda')
-        layerdiff_pipeline.text_encoder_2.to(dtype=torch.bfloat16, device='cuda')
+        layerdiff_pipeline.vae.to(dtype=torch_dtype, device=torch_device)
+        layerdiff_pipeline.trans_vae.to(dtype=torch_dtype, device=torch_device)
+        layerdiff_pipeline.unet.to(dtype=torch_dtype, device=torch_device)
+        layerdiff_pipeline.text_encoder.to(dtype=torch_dtype, device=torch_device)
+        layerdiff_pipeline.text_encoder_2.to(dtype=torch_dtype, device=torch_device)
         if group_offload:
-            layerdiff_pipeline.enable_group_offload('cuda', num_blocks_per_group=1)
+            if torch_device.type == 'cuda':
+                layerdiff_pipeline.enable_group_offload(torch_device.type, num_blocks_per_group=1)
+            else:
+                print(f'group_offload is only enabled for CUDA; skipping on {torch_device.type}')
 
     pipeline = layerdiff_pipeline
     if cache_tag_embeds:
@@ -82,7 +135,7 @@ def apply_layerdiff(
     scale = pad_size[0] / resolution
     Image.fromarray(fullpage).save(osp.join(saved, 'src_img.png'))
 
-    rng = torch.Generator(device=pipeline.unet.device).manual_seed(seed)
+    rng = _make_generator(pipeline.unet.device, seed)
 
     tag_version = pipeline.unet.get_tag_version()
     if tag_version == 'v2':
@@ -187,15 +240,21 @@ def apply_layerdiff(
 
 marigold_pipeline: MarigoldDepthPipeline = None
 def apply_marigold(srcp, pretrained: str, num_inference_steps=-1, seed=0, save_dir='workspace/layerdiff_output', target_tag_list=VALID_BODY_PARTS_V2, \
-    resolution=768, normalize_depth=False, disable_progressbar=False, cache_tag_embeds=True, group_offload=False):
+    resolution=768, normalize_depth=False, disable_progressbar=False, cache_tag_embeds=True, group_offload=False,
+    device='auto', dtype='auto'):
     global marigold_pipeline
+    torch_device = _resolve_device(device)
+    torch_dtype = _resolve_dtype(torch_device, dtype)
     if marigold_pipeline is None:
         unet = UNetFrameConditionModel.from_pretrained(pretrained, subfolder='unet')
         marigold_pipeline = MarigoldDepthPipeline.from_pretrained(pretrained, unet=unet)
-        marigold_pipeline.to(device='cuda', dtype=torch.bfloat16)
+        marigold_pipeline.to(device=torch_device, dtype=torch_dtype)
 
         if group_offload:
-            marigold_pipeline.enable_group_offload('cuda', num_blocks_per_group=1)
+            if torch_device.type == 'cuda':
+                marigold_pipeline.enable_group_offload(torch_device.type, num_blocks_per_group=1)
+            else:
+                print(f'group_offload is only enabled for CUDA; skipping on {torch_device.type}')
 
     pipe = marigold_pipeline
 
